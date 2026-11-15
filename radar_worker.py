@@ -33,6 +33,7 @@ from bot import (
 from db import DATABASE_BACKEND, init_db
 from distributed import COORDINATOR, REDIS_URL
 from radar import refresh_radar_stats_snapshot
+from radar_control import run_radar_when_enabled
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -100,17 +101,7 @@ async def radar_stats_snapshot_scheduler() -> None:
             await asyncio.sleep(60)
 
 
-async def main() -> None:
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN is required by Radar Worker for admin notifications")
-    if not REDIS_URL:
-        raise RuntimeError("REDIS_URL is required by Radar Worker")
-
-    await init_db()
-    await COORDINATOR.connect()
-    await COORDINATOR.ensure_group()
-    bot = Bot(BOT_TOKEN)
-
+async def _run_radar_tasks(bot: Bot) -> None:
     # Publish the first durable snapshot before starting a resumed/new crawl.
     # The main Telegram service can display this single-row record immediately.
     for attempt in range(1, 4):
@@ -124,23 +115,31 @@ async def main() -> None:
         if attempt < 3:
             await asyncio.sleep(10)
 
-    tasks = [
-        asyncio.create_task(radar_maintenance_scheduler(), name="radar-worker-maintenance"),
-        asyncio.create_task(radar_v3_observation_scheduler(), name="radar-worker-observations"),
-        asyncio.create_task(organic_velocity_scheduler(), name="radar-worker-organic-velocity"),
-        asyncio.create_task(radar_autoscan_scheduler(bot), name="radar-worker-autoscan"),
-        asyncio.create_task(radar_stats_snapshot_scheduler(), name="radar-worker-public-stats"),
-    ]
     log.warning(
-        "Dedicated DT Radar Worker online | version=%s db=%s snapshot_interval=%ss tasks=%s",
-        APP_VERSION, DATABASE_BACKEND, RADAR_STATS_SNAPSHOT_INTERVAL_SECONDS, len(tasks),
+        "Dedicated DT Radar Worker online | version=%s db=%s snapshot_interval=%ss",
+        APP_VERSION, DATABASE_BACKEND, RADAR_STATS_SNAPSHOT_INTERVAL_SECONDS,
     )
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(radar_maintenance_scheduler(), name="radar-worker-maintenance")
+        tasks.create_task(radar_v3_observation_scheduler(), name="radar-worker-observations")
+        tasks.create_task(organic_velocity_scheduler(), name="radar-worker-organic-velocity")
+        tasks.create_task(radar_autoscan_scheduler(bot), name="radar-worker-autoscan")
+        tasks.create_task(radar_stats_snapshot_scheduler(), name="radar-worker-public-stats")
+
+
+async def main() -> None:
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN is required by Radar Worker for admin notifications")
+    if not REDIS_URL:
+        raise RuntimeError("REDIS_URL is required by Radar Worker")
+
+    await init_db()
+    await COORDINATOR.connect()
+    await COORDINATOR.ensure_group()
+    bot = Bot(BOT_TOKEN)
     try:
-        await asyncio.gather(*tasks)
+        await run_radar_when_enabled(lambda: _run_radar_tasks(bot))
     finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
         await COORDINATOR.close()
         await bot.session.close()
 

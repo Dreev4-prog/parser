@@ -23,6 +23,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from db import SessionLocal
 from models import AppSetting, BotUser, PromoPost, PromoRun
 from i18n import LANG_EN, LANG_RU, get_user_language, protect_text, translate_text
+from radar_control import radar_enabled
 
 
 log = logging.getLogger("dt-parser-promotions")
@@ -293,13 +294,15 @@ def post_payload(post: PromoPost) -> dict:
     return {key: getattr(post, key) for key in ("title", "caption", "photo", "caption_en", "photo_en", "button_kind", "audience")}
 
 
-async def create_due_runs(now: datetime | None = None) -> None:
+async def create_due_runs(now: datetime | None = None, *, radar_active: bool = True) -> None:
     now = now or utcnow()
     async with SessionLocal() as session:
         posts = (await session.execute(select(PromoPost).where(
             PromoPost.enabled.is_(True), PromoPost.deleted.is_(False),
         ))).scalars().all()
         for post in posts:
+            if post.button_kind == "radar" and not radar_active:
+                continue
             due = scheduled_utc(post, now)
             if due < post.not_before or not due <= now < due + timedelta(minutes=CATCHUP_MINUTES):
                 continue
@@ -402,6 +405,10 @@ async def _finish(run_id: int, owner: str, status: str, error: str = "") -> None
 
 async def process_run(bot: Bot, run: PromoRun, owner: str, admin_ids: set[int]) -> None:
     payload = json.loads(run.payload)
+    is_radar_post = payload.get("button_kind") == "radar"
+    if is_radar_post and not await radar_enabled():
+        await _finish(run.id, owner, "cancelled")
+        return
     cursor = int(run.cursor_user_id)
     lease_lost = asyncio.Event()
 
@@ -438,6 +445,9 @@ async def process_run(bot: Bot, run: PromoRun, owner: str, admin_ids: set[int]) 
             for user_id in recipients:
                 if lease_lost.is_set() or utcnow() >= run.deadline_at:
                     return
+                if is_radar_post and not await radar_enabled():
+                    await _finish(run.id, owner, "cancelled")
+                    return
                 # Disabling/deleting a post or globally pausing takes effect before
                 # the next recipient. Delivery eligibility is also checked fresh.
                 post = await get_post(run.post_id)
@@ -462,6 +472,10 @@ async def process_run(bot: Bot, run: PromoRun, owner: str, admin_ids: set[int]) 
                                 raise
                             await asyncio.sleep(float(exc.retry_after) + 0.25)
                             if lease_lost.is_set():
+                                return
+                            if is_radar_post and not await radar_enabled():
+                                await _outcome(run.id, owner, "skipped")
+                                await _finish(run.id, owner, "cancelled")
                                 return
                             post = await get_post(run.post_id)
                             if not post or not post.enabled or not await promotions_enabled():
@@ -532,7 +546,7 @@ async def promotion_scheduler(bot: Bot, admin_ids: set[int]) -> None:
                 if await promotions_enabled():
                     # Keep recording due slots even while a previous post is
                     # broadcasting, so adjacent admin-selected times aren't lost.
-                    await create_due_runs()
+                    await create_due_runs(radar_active=await radar_enabled())
                     if active is None:
                         run = await claim_run(owner)
                         if run:

@@ -24,7 +24,9 @@ from radar import (
     claim_due_lifecycle_watches,
     complete_lifecycle_check,
     lifecycle_queue_stats,
+    release_lifecycle_claims,
 )
+from radar_control import run_radar_when_enabled
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 log = logging.getLogger("dtparser-lifecycle-worker")
@@ -60,7 +62,10 @@ class LifecycleWorker:
         self._last_heartbeat = 0.0
 
     async def close(self) -> None:
-        await self.parser.close()
+        try:
+            await release_lifecycle_claims(self.worker_id)
+        finally:
+            await self.parser.close()
 
     async def _process_one(self, job) -> None:
         async with self._sem:
@@ -133,7 +138,9 @@ class LifecycleWorker:
                     lease_seconds=LIFECYCLE_LEASE_SECONDS,
                 )
                 if jobs:
-                    await asyncio.gather(*(self._process_one(job) for job in jobs))
+                    async with asyncio.TaskGroup() as checks:
+                        for job in jobs:
+                            checks.create_task(self._process_one(job))
                     await asyncio.sleep(0)
                 else:
                     await self._heartbeat()
@@ -148,11 +155,15 @@ class LifecycleWorker:
 
 async def main() -> None:
     await init_db()
-    worker = LifecycleWorker()
-    try:
-        await worker.run()
-    finally:
-        await worker.close()
+
+    async def run() -> None:
+        worker = LifecycleWorker()
+        try:
+            await worker.run()
+        finally:
+            await worker.close()
+
+    await run_radar_when_enabled(run)
 
 
 if __name__ == "__main__":

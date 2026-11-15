@@ -2500,6 +2500,17 @@ async def record_ai_candidate(candidate_id: int, *, source_key: str | None = Non
         )
 
 
+async def release_lifecycle_claims(owner: str) -> None:
+    """Make this worker's unfinished availability checks available again."""
+    async with SessionLocal() as session:
+        await session.execute(
+            update(RadarLifecycleWatch)
+            .where(RadarLifecycleWatch.lease_owner == owner)
+            .values(lease_owner="", lease_until=None)
+        )
+        await session.commit()
+
+
 async def claim_due_lifecycle_watches(
     worker_id: str, *, limit: int = 20, lease_seconds: int = 180
 ) -> list[LifecycleJob]:

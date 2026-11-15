@@ -332,7 +332,10 @@ EN_MESSAGES = {
     "Первые": "First",
     "реальных находок можно посмотреть бесплатно.": "real finds are free to view.",
     "📡 Открыть DT Radar": "📡 Open DT Radar",
+    "DT Radar выключен.": "DT Radar is turned off.",
     "💎 Открыть полный доступ": "💎 Unlock full access",
+    "<b>📡 DT PARSER — MARKET ANALYTICS</b>\n\nСканируй рынок. Находи спрос. <b>Заходи раньше.</b>\n\n🔎 <b>Сканирование</b>\nАнализируй Kleinanzeigen и находи объявления, которые быстрее остальных набирают просмотры.\n\n<b>Начни с нового скана 👇</b>":
+        "<b>📡 DT PARSER — MARKET ANALYTICS</b>\n\nScan the market. Spot demand. <b>Get there early.</b>\n\n🔎 <b>Scan Kleinanzeigen</b>\nFind listings that are gaining views faster than others.\n\n<b>Start a new scan 👇</b>",
     "<b>📡 DT PARSER — MARKET ANALYTICS</b>\n\nСканируй рынок. Находи спрос. <b>Заходи раньше.</b>\n\n🔎 <b>Сканирование</b>\nАнализируй Kleinanzeigen и находи объявления, которые быстрее остальных набирают просмотры.\n\n📡 <b>DT Radar 3.0</b>\nRadar анализирует рынок и выцепляет <b>нестандартную товарку с растущим интересом</b>, пока её ещё не начали продавать все.\n\n<b>Выбери режим 👇</b>":
         "<b>📡 DT PARSER — MARKET ANALYTICS</b>\n\nScan the market. Spot demand. <b>Get there early.</b>\n\n🔎 <b>Scan Kleinanzeigen</b>\nFind listings that are gaining views faster than others.\n\n📡 <b>DT Radar 3.0</b>\nDiscover <b>unexpected products attracting growing interest</b> across the market.\n\n<b>Choose an option 👇</b>",
     "<b>🔎 Kleinanzeigen Analytics</b>\n\n⌛ <b>Подписка не активна</b>\n\nТвои прошлые сканы и сохранённые результаты остаются доступны. Можно открыть карточку скана, TOP, историю и скачать XLSX.\n\n🔒 Для нового скана, повторного запуска или обновления просмотров нужна активная подписка.":

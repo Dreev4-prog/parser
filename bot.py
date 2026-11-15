@@ -152,6 +152,7 @@ from radar import (
     radar_v3_checkpoint_telemetry,
     search_radar_products, toggle_radar_favorite,
 )
+from radar_control import radar_enabled, run_radar_when_enabled, set_radar_enabled
 from page_manager import (
     PAGE_PREFETCH_EXTRA_PAGES, PAGE_PREFETCH_LOW_WATER_PAGES, PAGE_PREFETCH_WINDOW_PAGES,
     REMOTE_PAGE_MANAGER, REMOTE_PAGE_WORKER_ENABLED, rolling_prefetch_range,
@@ -448,6 +449,19 @@ def _localize_telegram_method(method, language: str | None):
     return _copy_model_with_updates(method, **updates)
 
 
+async def _hide_disabled_radar_buttons(markup):
+    if not isinstance(markup, InlineKeyboardMarkup):
+        return markup
+    rows = [
+        [button for button in row if not (button.callback_data or "").startswith("radar")]
+        for row in markup.inline_keyboard
+    ]
+    if rows == markup.inline_keyboard or await radar_enabled():
+        return markup
+    rows = [row for row in rows if row]
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
 class LocalizedBot(Bot):
     """Bot wrapper that localizes both foreground and background sends."""
 
@@ -472,6 +486,10 @@ class LocalizedBot(Bot):
             except Exception:
                 log.debug("Could not resolve UI language for chat=%s", numeric_chat_id, exc_info=True)
 
+        markup = getattr(method, "reply_markup", None)
+        filtered = await _hide_disabled_radar_buttons(markup)
+        if filtered is not markup:
+            method = _copy_model_with_updates(method, reply_markup=filtered)
         method = _localize_telegram_method(method, language)
         return await super().__call__(method, request_timeout=request_timeout)
 _PROJECT_DIR = Path(__file__).resolve().parent
@@ -4720,6 +4738,9 @@ async def radar_maintenance_scheduler() -> None:
         return bool(running or queued or int(getattr(snap, "scan_jobs_active", 0) or 0) > 0 or int(getattr(snap, "background_pauses", 0) or 0) > 0)
     try:
         await asyncio.sleep(8)
+        await prepare_bump_resurrection_sweep_once()
+        await prepare_verified_organic_velocity_once()
+        await prepare_unified_48h_ranking_once()
         await prepare_radar_v3_once()
         await repair_radar_v3_historical_scores_once()
         restored_live = await repair_radar_v3_live_retention_once()
@@ -4737,7 +4758,6 @@ async def radar_maintenance_scheduler() -> None:
         try:
             if not await foreground_busy():
                 await bump_resurrection_integrity_sweep_once()
-                await _radar3_checkpoint_safe_snapshot(timeout_seconds=0.5)
             await asyncio.sleep(3600)
         except asyncio.CancelledError:
             raise
@@ -4789,6 +4809,7 @@ async def radar_v3_observation_scheduler() -> None:
     owner = f"parser:{os.getenv('RAILWAY_REPLICA_ID', os.getenv('HOSTNAME', 'local'))}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
     await asyncio.sleep(30)
     while True:
+        ids: list[str] = []
         try:
             running, queued = await _radar_foreground_counts()
             # User scans remain absolute priority. AutoScan itself is allowed to run
@@ -4839,6 +4860,11 @@ async def radar_v3_observation_scheduler() -> None:
             )
             await asyncio.sleep(10)
         except asyncio.CancelledError:
+            if ids:
+                try:
+                    await radar_v3_release_claims(owner, ids)
+                except Exception:
+                    log.warning("Could not release paused Radar observation claims", exc_info=True)
             raise
         except Exception:
             log.exception("DT Radar 3.0 observation scheduler error")
@@ -6234,9 +6260,10 @@ async def _radar_autoscan_run_category_controlled(coro, *, category_name: str):
             f"category watchdog {int(RADAR_AUTOSCAN_CATEGORY_TIMEOUT_SECONDS)}s"
         )
     finally:
-        if not stop_waiter.done():
-            stop_waiter.cancel()
-        await asyncio.gather(stop_waiter, return_exceptions=True)
+        if not task.done():
+            task.cancel()
+        stop_waiter.cancel()
+        await asyncio.gather(task, stop_waiter, return_exceptions=True)
 
 
 async def _radar_autoscan_inline_recover_category(attempt_factory, parser: KleinanzeigenParser, *, category_name: str):
@@ -6749,7 +6776,7 @@ async def _run_radar_autoscan_round(bot: Bot) -> None:
     """Single-flight wrapper for all AutoScan launch paths."""
     async with _radar_autoscan_run_guard:
         state = await load_radar_autoscan_state()
-        if state.get("status") != "running":
+        if state.get("status") != "running" or not await radar_enabled():
             return
         log.info(
             "DT Radar AutoScan runner entered round=%s index=%s/%s mode=%s",
@@ -6785,6 +6812,8 @@ def _schedule_radar_autoscan_launch_watchdog(bot: Bot, round_id: str) -> None:
     async def _watch() -> None:
         await asyncio.sleep(RADAR_AUTOSCAN_LAUNCH_WATCHDOG_SECONDS)
         try:
+            if not await radar_enabled():
+                return
             state = await load_radar_autoscan_state()
             if str(state.get("round_id") or "") != str(round_id or ""):
                 return
@@ -6862,6 +6891,20 @@ async def radar_autoscan_scheduler(bot: Bot) -> None:
         except Exception:
             log.exception("DT Radar AutoScan scheduler error")
             await asyncio.sleep(RADAR_AUTOSCAN_POLL_SECONDS)
+
+
+async def _run_local_radar_tasks(bot: Bot) -> None:
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(radar_maintenance_scheduler(), name="dt-radar-maintenance")
+            tasks.create_task(radar_v3_observation_scheduler(), name="dt-radar-v3-observations")
+            tasks.create_task(organic_velocity_scheduler(), name="verified-organic-velocity")
+            tasks.create_task(radar_autoscan_scheduler(bot), name="dt-radar-autoscan")
+    finally:
+        # Manual launches can run outside the scheduler for a fast first response.
+        if _radar_autoscan_kick_task is not None and not _radar_autoscan_kick_task.done():
+            _radar_autoscan_kick_task.cancel()
+            await asyncio.gather(_radar_autoscan_kick_task, return_exceptions=True)
 
 
 async def send_smart_export(
@@ -11306,7 +11349,9 @@ def payment_invoice_keyboard(payment: SubscriptionPayment) -> InlineKeyboardMark
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def admin_keyboard(ai_unread: int = 0, active_scans: int = 0) -> InlineKeyboardMarkup:
+def admin_keyboard(
+    ai_unread: int = 0, active_scans: int = 0, *, radar_active: bool = True,
+) -> InlineKeyboardMarkup:
     active = max(0, int(active_scans or 0))
     parsing_label = "👀 Кто сейчас парсит" if active <= 0 else f"👀 Сейчас парсят · {active}"
     rows = [
@@ -11319,14 +11364,16 @@ def admin_keyboard(ai_unread: int = 0, active_scans: int = 0) -> InlineKeyboardM
          InlineKeyboardButton(text="🔐 Режим доступа", callback_data="adminmode")],
         [InlineKeyboardButton(text="🎁 Бесплатные сканы", callback_data="admintrial"),
          InlineKeyboardButton(text="👥 Рефералы", callback_data="adminreferral")],
-        [InlineKeyboardButton(text="📡 DT Radar 3.0", callback_data="adminradarauto")],
+        [InlineKeyboardButton(
+            text="📡 DT Radar · ВКЛ" if radar_active else "📡 DT Radar · ВЫКЛ",
+            callback_data="adminradarcontrol",
+        )],
     ]
     if VINTED_LAB_ENABLED:
         rows.append([InlineKeyboardButton(text="🟣 Vinted Lab", callback_data="av:home")])
     rows.extend([
         [InlineKeyboardButton(text="🔎 Найти пользователя", callback_data="adminusersearch")],
-        [InlineKeyboardButton(text="📨 Daily Radar", callback_data="admindailyradar"),
-         InlineKeyboardButton(text="📣 Рассылка", callback_data="adminbroadcast")],
+        [InlineKeyboardButton(text="📣 Рассылка", callback_data="adminbroadcast")],
         [InlineKeyboardButton(text="⏰ Автопосты", callback_data="adminpromo")],
         [InlineKeyboardButton(text="🏠 Меню", callback_data="home")],
     ])
@@ -11899,6 +11946,47 @@ class ActivityAccessMiddleware(BaseMiddleware):
         return None
 
 
+class RadarAccessMiddleware(BaseMiddleware):
+    """Close entry points from old Telegram messages while DT Radar is paused."""
+
+    async def __call__(self, handler, event, data):
+        if isinstance(event, CallbackQuery):
+            action = event.data or ""
+            public_radar = action.startswith("radar")
+            admin_radar = action.startswith((
+                "adminradarauto", "adminradarfunnel:", "admindailyradar", "adminai", "aic:",
+            ))
+            if (public_radar or admin_radar) and not await radar_enabled():
+                if admin_radar and _is_admin(event.from_user.id) and isinstance(event.message, Message):
+                    await event.answer()
+                    await _show_admin_radar_control(event.message, False)
+                else:
+                    await event.answer(translate_text("DT Radar выключен.", _UI_LANGUAGE.get()), show_alert=True)
+                    if public_radar and isinstance(event.message, Message):
+                        markup = event.message.reply_markup
+                        filtered = await _hide_disabled_radar_buttons(markup)
+                        if filtered is not markup:
+                            try:
+                                await event.message.edit_reply_markup(reply_markup=filtered)
+                            except TelegramBadRequest:
+                                pass
+                return None
+        elif isinstance(event, Message):
+            raw_state = data.get("raw_state")
+            parts = (event.text or "").split(maxsplit=1)
+            command = parts[0].split("@", 1)[0].lower() if parts else ""
+            in_radar_form = raw_state in {
+                RadarInput.search.state, RadarInput.price.state, AdminInput.daily_radar_time.state,
+            }
+            if (command == "/radar" or (in_radar_form and not command.startswith("/"))) and not await radar_enabled():
+                state = data.get("state")
+                if state is not None and in_radar_form:
+                    await state.clear()
+                await event.answer("DT Radar выключен.")
+                return None
+        return await handler(event, data)
+
+
 dp = Dispatcher()
 
 # Language selection is resolved before commercial access so first-run users and
@@ -11906,6 +11994,10 @@ dp = Dispatcher()
 _language_middleware = LanguageContextMiddleware()
 dp.message.outer_middleware(_language_middleware)
 dp.callback_query.outer_middleware(_language_middleware)
+
+_radar_access_middleware = RadarAccessMiddleware()
+dp.message.outer_middleware(_radar_access_middleware)
+dp.callback_query.outer_middleware(_radar_access_middleware)
 
 # Commercial access/user tracking runs before regular handlers. It never performs
 # parser work, so Telegram navigation stays responsive while scans run in background.
@@ -11952,8 +12044,8 @@ async def _admin_running_scan_count() -> int:
 
 
 async def _admin_live_keyboard() -> InlineKeyboardMarkup:
-    active_scans = await _admin_running_scan_count()
-    return admin_keyboard(0, active_scans)
+    active_scans, radar_active = await asyncio.gather(_admin_running_scan_count(), radar_enabled())
+    return admin_keyboard(0, active_scans, radar_active=radar_active)
 
 
 def _worker_health_label(status: dict, *, active_key: str = "active_total") -> str:
@@ -13966,6 +14058,51 @@ async def admin_radar_funnel_handler(callback: CallbackQuery) -> None:
     )
 
 
+async def _show_admin_radar_control(message: Message, enabled: bool) -> None:
+    rows = [[InlineKeyboardButton(
+        text="⏸ Выключить DT Radar" if enabled else "▶️ Включить DT Radar",
+        callback_data="adminradarcontrol:off" if enabled else "adminradarcontrol:on",
+    )]]
+    if enabled:
+        rows.extend([
+            [InlineKeyboardButton(text="📡 Radar AutoScan", callback_data="adminradarauto")],
+            [InlineKeyboardButton(text="📨 Daily Radar", callback_data="admindailyradar")],
+        ])
+    rows.append([InlineKeyboardButton(text="⬅️ Админ-панель", callback_data="adminhome")])
+    await _edit_or_answer(
+        message,
+        "<b>📡 DT Radar</b>\n\n" + ("🟢 Включён" if enabled else "⏸ Выключен"),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@dp.callback_query(F.data.in_({"adminradarcontrol", "adminradarcontrol:on", "adminradarcontrol:off"}))
+async def admin_radar_control_handler(callback: CallbackQuery, state: FSMContext) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    action = callback.data.partition(":")[2]
+    if action:
+        enabled = action == "on"
+        try:
+            await set_radar_enabled(enabled)
+        except Exception:
+            log.exception("Could not save DT Radar switch")
+            await callback.answer("Не удалось сохранить настройку DT Radar", show_alert=True)
+            return
+    else:
+        enabled = await radar_enabled()
+    await callback.answer()
+    if isinstance(callback.message, Message):
+        await _show_admin_radar_control(callback.message, enabled)
+    if action:
+        try:
+            await setup_bot_commands(callback.bot)
+        except Exception:
+            log.warning("Could not refresh Telegram command menu after DT Radar switch", exc_info=True)
+
+
 @dp.callback_query(F.data == "adminradarauto")
 async def admin_radar_autoscan_handler(callback: CallbackQuery) -> None:
     if not _is_admin(callback.from_user.id):
@@ -14598,10 +14735,16 @@ def radar_daily_digest_keyboard(*, paid: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def _send_radar_daily_digest(bot: Bot, metrics: dict[str, int], recipients: list[int] | None = None) -> dict[str, int]:
+async def _send_radar_daily_digest(
+    bot: Bot, metrics: dict[str, int], recipients: list[int] | None = None,
+) -> dict[str, int | bool]:
     recipients = list(recipients) if recipients is not None else await _broadcast_recipient_ids()
     sent = blocked = failed = 0
+    paused = False
     for uid in recipients:
+        if not await radar_enabled():
+            paused = True
+            break
         paid = allowed(int(uid))
         try:
             try:
@@ -14611,6 +14754,9 @@ async def _send_radar_daily_digest(bot: Bot, metrics: dict[str, int], recipients
                 )
             except TelegramRetryAfter as exc:
                 await asyncio.sleep(float(exc.retry_after) + 0.2)
+                if not await radar_enabled():
+                    paused = True
+                    break
                 await bot.send_message(
                     int(uid), radar_daily_digest_text(metrics, paid=paid),
                     parse_mode=ParseMode.HTML, reply_markup=radar_daily_digest_keyboard(paid=paid),
@@ -14624,7 +14770,10 @@ async def _send_radar_daily_digest(bot: Bot, metrics: dict[str, int], recipients
             failed += 1
             log.warning("Daily Radar digest delivery failed user=%s", uid, exc_info=True)
         await asyncio.sleep(0.055)
-    return {"recipients": len(recipients), "sent": sent, "blocked": blocked, "failed": failed}
+    return {
+        "recipients": len(recipients), "sent": sent, "blocked": blocked,
+        "failed": failed, "paused": paused,
+    }
 
 
 async def radar_daily_digest_scheduler(bot: Bot) -> None:
@@ -14632,6 +14781,9 @@ async def radar_daily_digest_scheduler(bot: Bot) -> None:
     await asyncio.sleep(5)
     while True:
         try:
+            if not await radar_enabled():
+                await asyncio.sleep(RADAR_DAILY_DIGEST_POLL_SECONDS)
+                continue
             # Re-check due state only after acquiring the shared send lock so a manual
             # send and the scheduler cannot race into two deliveries.
             async with _RADAR_DAILY_DIGEST_SEND_LOCK:
@@ -14648,8 +14800,10 @@ async def radar_daily_digest_scheduler(bot: Bot) -> None:
                     )
                     if not metrics_fresh:
                         log.warning("Daily Radar scheduler skipped: fresh metrics unavailable")
-                    else:
+                    elif await radar_enabled():
                         result = await _send_radar_daily_digest(bot, metrics)
+                        if result["paused"] and not result["sent"]:
+                            continue
                         state = await load_radar_daily_digest_state()
                         state["last_sent_date"] = now.date().isoformat()
                         state["last_sent_at"] = now.replace(microsecond=0).isoformat()
@@ -14664,11 +14818,12 @@ async def radar_daily_digest_scheduler(bot: Bot) -> None:
                             now.date().isoformat(), result["recipients"], result["sent"], result["blocked"], result["failed"],
                             metrics.get("listings_seen", 0), metrics.get("signals_today", 0),
                         )
+                        heading = "⏸ Daily Radar приостановлен" if result["paused"] else "✅ Daily Radar отправлен"
                         for admin_id in sorted(ADMIN_IDS):
                             try:
                                 await bot.send_message(
                                     int(admin_id),
-                                    "✅ <b>Daily Radar отправлен</b>\n\n"
+                                    f"<b>{heading}</b>\n\n"
                                     f"Доставлено: <b>{result['sent']}</b> / {result['recipients']}\n"
                                     f"Недоступны: <b>{result['blocked']}</b> · ошибки: <b>{result['failed']}</b>",
                                     parse_mode=ParseMode.HTML,
@@ -14950,7 +15105,13 @@ async def admin_daily_radar_send_now_confirm(callback: CallbackQuery) -> None:
                 reply_markup=admin_daily_radar_keyboard(digest_state),
             )
             return
+        if not await radar_enabled():
+            await _show_admin_radar_control(callback.message, False)
+            return
         result = await _send_radar_daily_digest(callback.bot, metrics)
+        if result["paused"] and not result["sent"]:
+            await _show_admin_radar_control(callback.message, False)
+            return
         now = datetime.now(MOSCOW)
         # A manual send counts as today's digest so the scheduler does not duplicate it later.
         # The admin may still press "Send now" again explicitly if another blast is desired.
@@ -14971,9 +15132,10 @@ async def admin_daily_radar_send_now_confirm(callback: CallbackQuery) -> None:
         callback.from_user.id, result["recipients"], result["sent"], result["blocked"], result["failed"],
         metrics.get("listings_seen", 0), metrics.get("signals_today", 0),
     )
+    heading = "⏸ Daily Radar приостановлен" if result["paused"] else "✅ Daily Radar отправлен вручную"
     await _edit_or_answer(
         callback.message,
-        "✅ <b>Daily Radar отправлен вручную</b>\n\n"
+        f"<b>{heading}</b>\n\n"
         f"Получателей: <b>{result['recipients']}</b>\n"
         f"Доставлено: <b>{result['sent']}</b>\n"
         f"Недоступны: <b>{result['blocked']}</b> · ошибки: <b>{result['failed']}</b>\n\n"
@@ -14993,6 +15155,9 @@ async def admin_daily_radar_test(callback: CallbackQuery) -> None:
     metrics, fresh = await _radar_daily_digest_metrics_bounded(state)
     if not fresh:
         await callback.message.answer("⚠️ Не удалось получить свежие цифры Daily Radar. Тест не отправлен.")
+        return
+    if not await radar_enabled():
+        await _show_admin_radar_control(callback.message, False)
         return
     paid = allowed(callback.from_user.id)
     await callback.bot.send_message(
@@ -15668,9 +15833,9 @@ async def subscription_lifecycle_scheduler(bot: Bot) -> None:
 
 
 
-def user_commands_for_language(language: str = LANG_RU) -> list[BotCommand]:
+def user_commands_for_language(language: str = LANG_RU, *, radar_active: bool = True) -> list[BotCommand]:
     if language == LANG_EN:
-        return [
+        commands = [
             BotCommand(command="menu", description="🏠 Main menu"),
             BotCommand(command="new_scan", description="▶️ New scan"),
             BotCommand(command="stop", description="⏹ Stop parser"),
@@ -15683,36 +15848,46 @@ def user_commands_for_language(language: str = LANG_RU) -> list[BotCommand]:
             BotCommand(command="language", description="🌐 Language"),
             BotCommand(command="help", description="ℹ️ Help"),
         ]
-    return [
-        BotCommand(command="menu", description="🏠 Главное меню"),
-        BotCommand(command="new_scan", description="▶️ Новый скан"),
-        BotCommand(command="stop", description="⏹ Остановить парсер"),
-        BotCommand(command="my_scans", description="📊 Мои сканы"),
-        BotCommand(command="popular", description="🔥 Популярное"),
-        BotCommand(command="radar", description="📡 DT Radar"),
-        BotCommand(command="categories", description="🗂 Категории"),
-        BotCommand(command="settings", description="⚙️ Настройки"),
-        BotCommand(command="subscription", description="💎 Подписка"),
-        BotCommand(command="language", description="🌐 Язык"),
-        BotCommand(command="help", description="ℹ️ Помощь"),
-    ]
+    else:
+        commands = [
+            BotCommand(command="menu", description="🏠 Главное меню"),
+            BotCommand(command="new_scan", description="▶️ Новый скан"),
+            BotCommand(command="stop", description="⏹ Остановить парсер"),
+            BotCommand(command="my_scans", description="📊 Мои сканы"),
+            BotCommand(command="popular", description="🔥 Популярное"),
+            BotCommand(command="radar", description="📡 DT Radar"),
+            BotCommand(command="categories", description="🗂 Категории"),
+            BotCommand(command="settings", description="⚙️ Настройки"),
+            BotCommand(command="subscription", description="💎 Подписка"),
+            BotCommand(command="language", description="🌐 Язык"),
+            BotCommand(command="help", description="ℹ️ Помощь"),
+        ]
+    return commands if radar_active else [command for command in commands if command.command != "radar"]
+
+
+_USER_COMMAND_PROFILES: dict[int, tuple[str, bool]] = {}
 
 
 async def set_user_command_language(bot: Bot, user_id: int, language: str) -> None:
     if int(user_id) in ADMIN_IDS:
         return
+    profile = (language, await radar_enabled())
+    if _USER_COMMAND_PROFILES.get(int(user_id)) == profile:
+        return
     try:
         await bot.set_my_commands(
-            user_commands_for_language(language),
+            user_commands_for_language(language, radar_active=profile[1]),
             scope=BotCommandScopeChat(chat_id=int(user_id)),
         )
+        _USER_COMMAND_PROFILES[int(user_id)] = profile
     except Exception:
         log.debug("Could not update command language user=%s", user_id, exc_info=True)
 
 
 async def setup_bot_commands(bot: Bot) -> None:
     """Configure Telegram's bottom-left Menu button and command list."""
-    user_commands = user_commands_for_language(LANG_RU)
+    radar_active = await radar_enabled()
+    user_commands = user_commands_for_language(LANG_RU, radar_active=radar_active)
     admin_commands = user_commands + [
         BotCommand(command="admin", description="🛠 Админ-панель"),
     ]
@@ -15722,7 +15897,10 @@ async def setup_bot_commands(bot: Bot) -> None:
     # a per-chat command list so the user's explicit choice wins.
     await bot.set_my_commands(user_commands, scope=BotCommandScopeDefault())
     try:
-        await bot.set_my_commands(user_commands_for_language(LANG_EN), scope=BotCommandScopeDefault(), language_code="en")
+        await bot.set_my_commands(
+            user_commands_for_language(LANG_EN, radar_active=radar_active),
+            scope=BotCommandScopeDefault(), language_code="en",
+        )
     except Exception:
         log.debug("Could not configure Telegram English command list", exc_info=True)
     # Admin chats get the same menu plus /admin.
@@ -15843,7 +16021,8 @@ async def _show_onboarding(message: Message, user_id: int, step: int = 1) -> Non
 
 
 def home_text(
-    selected_count: int, auto_observations: bool = False, access_active: bool = True, trial_remaining: int = 0
+    selected_count: int, auto_observations: bool = False, access_active: bool = True,
+    trial_remaining: int = 0, *, radar_active: bool = True,
 ) -> str:
     if not access_active and trial_remaining > 0:
         return (
@@ -15862,11 +16041,15 @@ def home_text(
             "Можно открыть карточку скана, TOP, историю и скачать XLSX.\n\n"
             "🔒 Для нового скана, повторного запуска или обновления просмотров нужна активная подписка."
         )
-    return (
+    scan_text = (
         "<b>📡 DT PARSER — MARKET ANALYTICS</b>\n\n"
         "Сканируй рынок. Находи спрос. <b>Заходи раньше.</b>\n\n"
         "🔎 <b>Сканирование</b>\n"
         "Анализируй Kleinanzeigen и находи объявления, которые быстрее остальных набирают просмотры.\n\n"
+    )
+    if not radar_active:
+        return scan_text + "<b>Начни с нового скана 👇</b>"
+    return scan_text + (
         "📡 <b>DT Radar 3.0</b>\n"
         "Radar анализирует рынок и выцепляет <b>нестандартную товарку с растущим интересом</b>, "
         "пока её ещё не начали продавать все.\n\n"
@@ -15876,12 +16059,13 @@ def home_text(
 
 async def _send_home_message(message: Message, user_id: int, *, intro: bool = False) -> None:
     """Send the branded DT PARSER home card with low-latency navigation."""
-    selected, user_settings, trial, referral_enabled, language = await asyncio.gather(
+    selected, user_settings, trial, referral_enabled, language, radar_active = await asyncio.gather(
         get_selected(user_id),
         get_settings(user_id),
         get_trial_status(user_id),
         referral_promo_enabled(),
         get_user_language(user_id),
+        radar_enabled(),
     )
     auto_enabled = bool(getattr(user_settings, "auto_observations", False))
     access_active = allowed(user_id)
@@ -15892,9 +16076,9 @@ async def _send_home_message(message: Message, user_id: int, *, intro: bool = Fa
         referral_enabled=bool(referral_enabled),
     )
     caption = home_text(
-        len(selected), auto_enabled, access_active=access_active, trial_remaining=trial_remaining
+        len(selected), auto_enabled, access_active=access_active, trial_remaining=trial_remaining,
+        radar_active=radar_active,
     )
-
     image_key = LANG_EN if language == LANG_EN else LANG_RU
     image_path = MENU_IMAGE_PATH_EN if image_key == LANG_EN else MENU_IMAGE_PATH
     if image_key in _MENU_IMAGE_FILE_IDS:
@@ -16073,6 +16257,9 @@ async def start(message: Message, state: FSMContext) -> None:
 async def menu_command(message: Message, state: FSMContext) -> None:
     await state.clear()
     await _send_home_message(message, message.from_user.id)
+    language = await get_user_language(message.from_user.id)
+    if language is not None:
+        await set_user_command_language(message.bot, message.from_user.id, language)
 
 
 @dp.message(Command("new_scan"))
@@ -19145,24 +19332,9 @@ async def main() -> None:
             "disabled on Railway so production cannot silently run in mode=local."
         )
     await init_db()
-    # v4.15.6 correctness-first: hide the pre-v4.15.6 Radar immediately, before
-    # Telegram polling starts. The sweep only marks historical links checked; a
-    # fresh v4.15.6 demand-safe signal is required to certify/rebuild a family.
-    await prepare_bump_resurrection_sweep_once()
     organic_cleanup = await purge_nonorganic_analytics(
         infer_historical_price_drops=True
     )
-    velocity_repair = await prepare_verified_organic_velocity_once()
-    if any(int(v or 0) for v in velocity_repair.values()):
-        log.warning("v4.15.7 Verified Organic Velocity startup repair: %s", velocity_repair)
-    unified_repair = await prepare_unified_48h_ranking_once()
-    if any(int(v or 0) for v in unified_repair.values()):
-        log.warning("v4.20.0 Unified 48H Radar startup repair: %s", unified_repair)
-    # Radar startup preservation guard: never destructively clear evidence on deploy.
-    await prepare_radar_v3_once()
-    history_score_repair = await repair_radar_v3_historical_scores_once()
-    if history_score_repair:
-        log.warning("v4.21.14 Radar history score repair: restored %s stale scores", history_score_repair)
     if organic_cleanup.get("dirty_listings", 0):
         log.warning(
             "v4.15.3 Strict Organic Radar Gate cleanup: %s",
@@ -19285,14 +19457,9 @@ async def main() -> None:
     database_retention_task = asyncio.create_task(
         database_retention_scheduler(), name="postgres-retention-scheduler"
     )
-    # v4.23.17 ownership: the main parser runs Radar AutoScan, exact checkpoints,
-    # maintenance and velocity itself. No separate Radar Worker is required.
-    radar_background_tasks: list[asyncio.Task] = [
-        asyncio.create_task(radar_maintenance_scheduler(), name="dt-radar-maintenance"),
-        asyncio.create_task(radar_v3_observation_scheduler(), name="dt-radar-v3-observations"),
-        asyncio.create_task(organic_velocity_scheduler(), name="verified-organic-velocity"),
-        asyncio.create_task(radar_autoscan_scheduler(bot), name="dt-radar-autoscan"),
-    ]
+    radar_supervisor_task = asyncio.create_task(
+        run_radar_when_enabled(lambda: _run_local_radar_tasks(bot)), name="dt-radar-supervisor",
+    )
     radar_daily_digest_task = asyncio.create_task(radar_daily_digest_scheduler(bot), name="dt-radar-daily-digest")
     vinted_radar_task = (
         asyncio.create_task(vinted_radar_autoscan_scheduler(), name="vinted-radar-1-autoscan")
@@ -19314,8 +19481,7 @@ async def main() -> None:
         promotion_task.cancel()
         archive_task.cancel()
         database_retention_task.cancel()
-        for task in radar_background_tasks:
-            task.cancel()
+        radar_supervisor_task.cancel()
         radar_daily_digest_task.cancel()
         if vinted_radar_task is not None:
             vinted_radar_task.cancel()
@@ -19325,7 +19491,7 @@ async def main() -> None:
             task.cancel()
         shutdown_tasks = [
             payment_task, subscription_task, promotion_task, archive_task, database_retention_task,
-            radar_daily_digest_task, *radar_background_tasks, *observation_tasks, *worker_tasks,
+            radar_daily_digest_task, radar_supervisor_task, *observation_tasks, *worker_tasks,
         ]
         if vinted_radar_task is not None:
             shutdown_tasks.append(vinted_radar_task)
