@@ -4739,6 +4739,7 @@ async def radar_maintenance_scheduler() -> None:
     try:
         await asyncio.sleep(8)
         await prepare_bump_resurrection_sweep_once()
+        await purge_nonorganic_analytics(infer_historical_price_drops=True)
         await prepare_verified_organic_velocity_once()
         await prepare_unified_48h_ranking_once()
         await prepare_radar_v3_once()
@@ -19332,14 +19333,6 @@ async def main() -> None:
             "disabled on Railway so production cannot silently run in mode=local."
         )
     await init_db()
-    organic_cleanup = await purge_nonorganic_analytics(
-        infer_historical_price_drops=True
-    )
-    if organic_cleanup.get("dirty_listings", 0):
-        log.warning(
-            "v4.15.3 Strict Organic Radar Gate cleanup: %s",
-            organic_cleanup,
-        )
     invalidated_views = await invalidate_untrusted_view_analytics_once()
     if invalidated_views:
         log.warning(

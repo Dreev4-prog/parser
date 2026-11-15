@@ -9,9 +9,10 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, case, delete, func, or_, select, text, update
+from sqlalchemy import and_, any_, bindparam, case, delete, func, or_, select, text, update
 
 from db import DATABASE_BACKEND, SessionLocal
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from categories import CATEGORIES
@@ -3465,6 +3466,13 @@ async def toggle_radar_favorite(user_id: int, product_id: int) -> bool:
             return True
 
 
+def _cleanup_ids_match(session, column, ids):
+    # Full-database repairs can contain more IDs than asyncpg can bind separately.
+    if session.get_bind().dialect.name == "postgresql":
+        return column == any_(bindparam(None, value=ids, type_=ARRAY(column.type)))
+    return column.in_(ids)
+
+
 async def purge_nonorganic_analytics(
     external_ids: list[str] | set[str] | tuple[str, ...] | None = None,
     *,
@@ -3528,8 +3536,8 @@ async def purge_nonorganic_analytics(
             )
             if requested is not None:
                 ordered_requested = sorted(requested)
-                listing_query = listing_query.where(Listing.external_id.in_(ordered_requested))
-                registry_query = registry_query.where(ListingIntegrity.external_id.in_(ordered_requested))
+                listing_query = listing_query.where(_cleanup_ids_match(session, Listing.external_id, ordered_requested))
+                registry_query = registry_query.where(_cleanup_ids_match(session, ListingIntegrity.external_id, ordered_requested))
 
             dirty_listing_rows = list((await session.execute(listing_query)).scalars().all())
             dirty_registry_rows = list((await session.execute(registry_query)).scalars().all())
@@ -3546,10 +3554,10 @@ async def purge_nonorganic_analytics(
             # contamination, then make Listing and listing_integrity agree on the
             # sticky OR of both flags. This repair is idempotent.
             all_listing_rows = list((await session.execute(
-                select(Listing).where(Listing.external_id.in_(dirty_ids))
+                select(Listing).where(_cleanup_ids_match(session, Listing.external_id, dirty_ids))
             )).scalars().all())
             all_registry_rows = list((await session.execute(
-                select(ListingIntegrity).where(ListingIntegrity.external_id.in_(dirty_ids))
+                select(ListingIntegrity).where(_cleanup_ids_match(session, ListingIntegrity.external_id, dirty_ids))
             )).scalars().all())
             listings_by_id = {str(row.external_id): row for row in all_listing_rows}
             registry = {str(row.external_id): row for row in all_registry_rows}
@@ -3584,43 +3592,43 @@ async def purge_nonorganic_analytics(
 
             candidate_rows = (await session.execute(
                 select(AIEarlyWinnerCandidate.id, AIEarlyWinnerCandidate.run_id).where(
-                    AIEarlyWinnerCandidate.external_id.in_(dirty_ids)
+                    _cleanup_ids_match(session, AIEarlyWinnerCandidate.external_id, dirty_ids)
                 )
             )).all()
             candidate_ids = sorted({int(row[0]) for row in candidate_rows})
             run_ids = sorted({int(row[1]) for row in candidate_rows})
             if candidate_ids:
                 await session.execute(delete(AIEarlyWinnerObservation).where(
-                    AIEarlyWinnerObservation.candidate_id.in_(candidate_ids)
+                    _cleanup_ids_match(session, AIEarlyWinnerObservation.candidate_id, candidate_ids)
                 ))
                 await session.execute(delete(AIEarlyWinnerEvent).where(
-                    AIEarlyWinnerEvent.candidate_id.in_(candidate_ids)
+                    _cleanup_ids_match(session, AIEarlyWinnerEvent.candidate_id, candidate_ids)
                 ))
                 deleted_candidates = await session.execute(delete(AIEarlyWinnerCandidate).where(
-                    AIEarlyWinnerCandidate.id.in_(candidate_ids)
+                    _cleanup_ids_match(session, AIEarlyWinnerCandidate.id, candidate_ids)
                 ))
                 stats["ai_candidates"] = int(deleted_candidates.rowcount or 0)
 
             affected_product_ids = set((await session.execute(
-                select(RadarSnapshot.product_id).where(RadarSnapshot.external_id.in_(dirty_ids))
+                select(RadarSnapshot.product_id).where(_cleanup_ids_match(session, RadarSnapshot.external_id, dirty_ids))
             )).scalars().all())
             affected_product_ids.update((await session.execute(
-                select(RadarProductListing.product_id).where(RadarProductListing.external_id.in_(dirty_ids))
+                select(RadarProductListing.product_id).where(_cleanup_ids_match(session, RadarProductListing.external_id, dirty_ids))
             )).scalars().all())
             affected_product_ids.update((await session.execute(
-                select(RadarLifecycleWatch.product_id).where(RadarLifecycleWatch.external_id.in_(dirty_ids))
+                select(RadarLifecycleWatch.product_id).where(_cleanup_ids_match(session, RadarLifecycleWatch.external_id, dirty_ids))
             )).scalars().all())
 
             deleted_snapshots = await session.execute(delete(RadarSnapshot).where(
-                RadarSnapshot.external_id.in_(dirty_ids)
+                _cleanup_ids_match(session, RadarSnapshot.external_id, dirty_ids)
             ))
             stats["radar_snapshots"] = int(deleted_snapshots.rowcount or 0)
             deleted_links = await session.execute(delete(RadarProductListing).where(
-                RadarProductListing.external_id.in_(dirty_ids)
+                _cleanup_ids_match(session, RadarProductListing.external_id, dirty_ids)
             ))
             stats["radar_links"] = int(deleted_links.rowcount or 0)
             deleted_watches = await session.execute(delete(RadarLifecycleWatch).where(
-                RadarLifecycleWatch.external_id.in_(dirty_ids)
+                _cleanup_ids_match(session, RadarLifecycleWatch.external_id, dirty_ids)
             ))
             stats["lifecycle_watches"] = int(deleted_watches.rowcount or 0)
 
