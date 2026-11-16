@@ -234,6 +234,19 @@ EN_MESSAGES = {
     "📦 Архив сканов": "📦 Scan archive",
     "📊 Скан": "📊 Scan",
     "🎁 Получить день бесплатно": "🎁 Get a free day",
+    "🎁 Пригласить друзей": "🎁 Invite friends",
+    "🎁 Приведи двух — получи три дня": "🎁 Invite two friends and earn three days",
+    "Принимаем приглашения до": "Invites are open until",
+    "МСК.": "MSK.",
+    "Два новых друга должны завершить по одному скану в течение 48 часов после входа. Можно начать с бесплатного скана. Бонус начисляется один раз за акцию.":
+        "Two new friends must each complete a scan within 48 hours of joining. A free scan counts. There is one reward per campaign.",
+    "Приём новых приглашений в акцию завершён. У каждого принятого друга есть 48 часов с момента входа.":
+        "The campaign is closed to new invites. Friends who already joined have 48 hours from joining to complete a scan.",
+    "🎯 Завершили первый скан:": "🎯 Completed their first scan:",
+    "✅ Бонус +3 дня начислен.": "✅ Your 3-day bonus was added.",
+    "🎁 <b>Твои друзья завершили первые сканы. Начислено 3 дня доступа!</b>":
+        "🎁 <b>Your friends completed their first scans. You earned 3 extra days!</b>",
+    "Доступ до <b>": "Access until <b>",
     "🛠 Админ-панель": "🛠 Admin panel",
     "🔄 Допроверить категории": "🔄 Recheck incomplete categories",
     "🔄 Допроверить проблемные категории": "🔄 Recheck incomplete categories",

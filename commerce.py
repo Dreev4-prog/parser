@@ -9,10 +9,13 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import httpx
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, text
 
 from db import SessionLocal
-from models import AppSetting, BotUser, ReferralInvite, SubscriptionPayment, SubscriptionPlan, UserScan
+from models import (
+    AppSetting, BotUser, ReferralInvite, ReferralScanCampaign, ReferralScanInvite,
+    SubscriptionPayment, SubscriptionPlan, UserScan,
+)
 
 log = logging.getLogger("kleinanzeigen-commerce")
 
@@ -44,6 +47,11 @@ REFERRAL_PROMO_SETTING_KEY = "referral_promo_enabled"
 REFERRAL_PROMO_DEFAULT_ENABLED = True
 REFERRAL_USERS_PER_REWARD = 2
 REFERRAL_REWARD_DAYS = 1
+REFERRAL_SCAN_CAMPAIGN_DURATION = timedelta(days=7)
+REFERRAL_SCAN_DEADLINE = timedelta(hours=48)
+REFERRAL_SCAN_REWARD_DAYS = 3
+_referral_campaign_lock = asyncio.Lock()
+_referral_settlement_lock = asyncio.Lock()
 
 
 class PaymentProviderError(RuntimeError):
@@ -221,15 +229,24 @@ async def touch_user(
                             if promo_setting is None
                             else str(promo_setting.value or "").strip().lower() in {"1", "true", "yes", "on"}
                         )
-                        session.add(ReferralInvite(
+                        campaign = await _latest_referral_scan_campaign(session)
+                        if campaign is not None and not campaign.starts_at <= now < campaign.ends_at:
+                            campaign = None
+                        invite = ReferralInvite(
                             referrer_user_id=referrer_id,
                             referred_user_id=uid,
-                            promo_eligible=promo_enabled,
+                            promo_eligible=promo_enabled and campaign is None,
                             created_at=now,
-                        ))
+                        )
+                        session.add(invite)
                         await session.flush()
 
-                        if promo_enabled:
+                        if campaign is not None:
+                            session.add(ReferralScanInvite(
+                                invite_id=invite.id, campaign_id=campaign.id,
+                                scan_deadline_at=now + REFERRAL_SCAN_DEADLINE,
+                            ))
+                        elif promo_enabled:
                             pending = list((await session.execute(
                                 select(ReferralInvite)
                                 .where(
@@ -330,6 +347,142 @@ async def referral_admin_stats() -> dict[str, int]:
         "days_earned": rewarded // REFERRAL_USERS_PER_REWARD * REFERRAL_REWARD_DAYS,
         "referrers": referrers,
     }
+
+
+async def _latest_referral_scan_campaign(session) -> ReferralScanCampaign | None:
+    return (await session.execute(
+        select(ReferralScanCampaign).order_by(ReferralScanCampaign.id.desc()).limit(1)
+    )).scalar_one_or_none()
+
+
+async def start_referral_scan_campaign() -> bool:
+    async with _referral_campaign_lock, SessionLocal() as session:
+        if session.get_bind().dialect.name == "postgresql":
+            await session.execute(text("SELECT pg_advisory_xact_lock(hashtext('dt-referral-scan-campaign'))"))
+        now = datetime.utcnow()
+        campaign = await _latest_referral_scan_campaign(session)
+        if campaign is not None and campaign.ends_at > now:
+            return False
+        session.add(ReferralScanCampaign(starts_at=now, ends_at=now + REFERRAL_SCAN_CAMPAIGN_DURATION))
+        await session.commit()
+        return True
+
+
+async def stop_referral_scan_campaign(campaign_id: int) -> bool:
+    async with _referral_campaign_lock, SessionLocal() as session:
+        if session.get_bind().dialect.name == "postgresql":
+            await session.execute(text("SELECT pg_advisory_xact_lock(hashtext('dt-referral-scan-campaign'))"))
+        campaign = await _latest_referral_scan_campaign(session)
+        now = datetime.utcnow()
+        if campaign is None or campaign.id != campaign_id or campaign.ends_at <= now:
+            return False
+        campaign.ends_at = now
+        await session.commit()
+        return True
+
+
+@dataclass(frozen=True)
+class ReferralScanCampaignStats:
+    id: int = 0
+    ends_at: datetime | None = None
+    active: bool = False
+    invited: int = 0
+    qualified: int = 0
+    bonuses: int = 0
+
+
+async def referral_scan_campaign_stats(user_id: int | None = None) -> ReferralScanCampaignStats:
+    async with SessionLocal() as session:
+        campaign = await _latest_referral_scan_campaign(session)
+        if campaign is None:
+            return ReferralScanCampaignStats()
+        query = select(
+            func.count(ReferralScanInvite.invite_id),
+            func.count(ReferralScanInvite.qualified_at),
+            func.count(ReferralScanInvite.rewarded_at),
+        ).where(ReferralScanInvite.campaign_id == campaign.id)
+        if user_id is not None:
+            query = query.join(ReferralInvite, ReferralInvite.id == ReferralScanInvite.invite_id).where(
+                ReferralInvite.referrer_user_id == int(user_id)
+            )
+        invited, qualified, rewarded = (await session.execute(query)).one()
+        return ReferralScanCampaignStats(
+            campaign.id, campaign.ends_at, campaign.starts_at <= datetime.utcnow() < campaign.ends_at,
+            invited, qualified, rewarded // REFERRAL_USERS_PER_REWARD,
+        )
+
+
+async def _settle_referral_scan(invite_id: int, finished_at: datetime) -> tuple[int, datetime] | None:
+    async with _referral_settlement_lock, SessionLocal() as session:
+        invite = await session.get(ReferralInvite, invite_id)
+        if invite is None:
+            return None
+        referrer = await session.get(BotUser, invite.referrer_user_id, with_for_update=True)
+        participant = await session.get(ReferralScanInvite, invite_id)
+        if referrer is None or participant is None or participant.qualified_at is not None:
+            return None
+        participant.qualified_at = finished_at
+
+        # Hold the same referrer row lock until the progress and access extension
+        # are committed. Simultaneous scan completions can grant only one bonus.
+        campaign_entries = (
+            select(ReferralScanInvite)
+            .join(ReferralInvite, ReferralInvite.id == ReferralScanInvite.invite_id)
+            .where(
+                ReferralScanInvite.campaign_id == participant.campaign_id,
+                ReferralInvite.referrer_user_id == referrer.user_id,
+            )
+        )
+        reward_until = None
+        if not referrer.is_banned:
+            prior_reward = (await session.execute(
+                campaign_entries.where(ReferralScanInvite.rewarded_at.is_not(None)).limit(1)
+            )).scalar_one_or_none()
+            if prior_reward is None:
+                qualifying_pair = (await session.execute(
+                    campaign_entries.where(ReferralScanInvite.qualified_at.is_not(None))
+                    .order_by(ReferralScanInvite.qualified_at, ReferralScanInvite.invite_id)
+                    .limit(REFERRAL_USERS_PER_REWARD)
+                )).scalars().all()
+                if len(qualifying_pair) == REFERRAL_USERS_PER_REWARD:
+                    now = datetime.utcnow()
+                    base = max(now, referrer.access_until) if referrer.access_until else now
+                    reward_until = base + timedelta(days=REFERRAL_SCAN_REWARD_DAYS)
+                    referrer.access_until = reward_until
+                    referrer.expiry_warning_sent_for = None
+                    referrer.expiry_expired_sent_for = None
+                    for entry in qualifying_pair:
+                        entry.rewarded_at = now
+        await session.commit()
+    if reward_until is not None:
+        _access_cache[invite.referrer_user_id] = reward_until
+        return invite.referrer_user_id, reward_until
+    return None
+
+
+async def settle_referral_scan_campaign() -> list[tuple[int, datetime]]:
+    """Recover first successful scans from the DB, even after a process restart."""
+    async with SessionLocal() as session:
+        ready = (await session.execute(
+            select(ReferralScanInvite.invite_id, func.min(UserScan.finished_at))
+            .join(ReferralInvite, ReferralInvite.id == ReferralScanInvite.invite_id)
+            .join(UserScan, UserScan.user_id == ReferralInvite.referred_user_id)
+            .where(
+                ReferralScanInvite.qualified_at.is_(None),
+                UserScan.status == "done", UserScan.target_complete.is_(True),
+                UserScan.created_at >= ReferralInvite.created_at,
+                UserScan.finished_at <= ReferralScanInvite.scan_deadline_at,
+            )
+            .group_by(ReferralScanInvite.invite_id)
+            .order_by(ReferralScanInvite.invite_id)
+            .limit(100)
+        )).all()
+    rewards = []
+    for invite_id, finished_at in ready:
+        reward = await _settle_referral_scan(invite_id, finished_at)
+        if reward is not None:
+            rewards.append(reward)
+    return rewards
 
 
 async def get_user(user_id: int) -> BotUser | None:
@@ -441,7 +594,7 @@ async def recent_users(limit: int = 20) -> list[BotUser]:
 async def grant_access_days(user_id: int, days: int) -> datetime:
     days = max(1, min(3650, int(days)))
     async with SessionLocal() as session:
-        row = await session.get(BotUser, int(user_id))
+        row = await session.get(BotUser, int(user_id), with_for_update=True)
         if row is None:
             row = BotUser(user_id=int(user_id), joined_at=datetime.utcnow(), last_seen_at=datetime.utcnow())
             session.add(row)
@@ -460,7 +613,7 @@ async def grant_access_days(user_id: int, days: int) -> datetime:
 
 async def revoke_access(user_id: int) -> None:
     async with SessionLocal() as session:
-        row = await session.get(BotUser, int(user_id))
+        row = await session.get(BotUser, int(user_id), with_for_update=True)
         if row is not None:
             row.access_until = None
             row.expiry_warning_sent_for = None
@@ -766,7 +919,7 @@ async def _refresh_payment_locked(payment_id: int) -> tuple[SubscriptionPayment 
         if row.status == "paid":
             return row, False
         plan = await session.get(SubscriptionPlan, row.plan_key)
-        user = await session.get(BotUser, row.user_id)
+        user = await session.get(BotUser, row.user_id, with_for_update=True)
         if plan is None:
             row.status = "failed"
             row.raw_status = "paid_but_plan_missing"

@@ -111,14 +111,16 @@ from distributed import (
 from scan_control import ScanStopRequested, wait_for_task_or_stop
 from scan_selection import MAX_SELECTED_CATEGORIES, bulk_group_selection, toggle_selection, validate_scan_category_keys
 from commerce import (
-    PAYMENT_POLL_SECONDS, PaymentProviderError, admin_stats, cached_access_until,
+    PAYMENT_POLL_SECONDS, REFERRAL_SCAN_DEADLINE, PaymentProviderError,
+    ReferralScanCampaignStats, admin_stats, cached_access_until,
     create_subscription_payment, current_access_mode, find_users, get_payment,
     get_plan, get_plans, get_user as get_commerce_user, grant_access_days,
     has_access, initialize_commerce, is_banned_cached, pending_payments,
     provider_enabled, providers_status, recent_payments, recent_users,
-    referral_admin_stats, referral_promo_enabled, referral_user_stats,
+    referral_admin_stats, referral_promo_enabled, referral_scan_campaign_stats, referral_user_stats,
     refresh_payment, revoke_access, set_access_mode, set_banned, toggle_plan,
-    set_referral_promo_enabled,
+    set_referral_promo_enabled, settle_referral_scan_campaign,
+    start_referral_scan_campaign, stop_referral_scan_campaign,
     touch_user, update_plan_price, set_onboarding_completed, user_payments,
     subscription_notice_candidates, mark_subscription_notice,
 )
@@ -1236,7 +1238,7 @@ def main_keyboard(
             [InlineKeyboardButton(text="💎 Продлить подписку", callback_data="subscription")],
         ]
     if referral_enabled:
-        rows.append([InlineKeyboardButton(text="🎁 Получить день бесплатно", callback_data="referral")])
+        rows.append([InlineKeyboardButton(text="🎁 Пригласить друзей", callback_data="referral")])
     if admin:
         rows.append([InlineKeyboardButton(text="🛠 Админ-панель", callback_data="adminhome")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -2435,6 +2437,9 @@ async def backfill_recent_observation_plans() -> int:
     return len(rows)
 
 
+_referral_scan_wakeup = asyncio.Event()
+
+
 async def finalize_user_scan(job: "ScanJob", *, cancelled: bool = False) -> None:
     if job.scan_id is None:
         return
@@ -2527,6 +2532,7 @@ async def finalize_user_scan(job: "ScanJob", *, cancelled: bool = False) -> None
             await session.commit()
 
     if not cancelled and job.incomplete_categories == 0:
+        _referral_scan_wakeup.set()
         # v4.23.16: user scans keep their own saved exact counters and optional
         # +3/+6/+12h measurements, but they no longer seed the shared Radar queue.
         # AutoScan is the sole Radar baseline source, so a deep user scan cannot
@@ -11397,11 +11403,15 @@ def admin_trial_keyboard(enabled: bool) -> InlineKeyboardMarkup:
     ])
 
 
-def admin_referral_keyboard(enabled: bool) -> InlineKeyboardMarkup:
+def admin_referral_keyboard(enabled: bool, campaign: ReferralScanCampaignStats) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
-            text="⏸ Выключить акцию" if enabled else "▶️ Включить акцию",
+            text="⏸ Выключить обычный бонус" if enabled else "▶️ Включить обычный бонус",
             callback_data="adminreferral:toggle",
+        )],
+        [InlineKeyboardButton(
+            text="⏹ Остановить набор" if campaign.active else "▶️ Запустить акцию «+3 дня»",
+            callback_data=f"adminreferral:scan:stop:{campaign.id}" if campaign.active else "adminreferral:scan:start",
         )],
         [InlineKeyboardButton(text="🔄 Обновить", callback_data="adminreferral")],
         [InlineKeyboardButton(text="⬅️ Админ-панель", callback_data="adminhome")],
@@ -12271,8 +12281,8 @@ async def radar_upgrade_handler(callback: CallbackQuery, state: FSMContext) -> N
 
 
 async def _referral_screen(user_id: int, bot: Bot) -> tuple[str, InlineKeyboardMarkup]:
-    enabled, stats = await asyncio.gather(
-        referral_promo_enabled(), referral_user_stats(user_id)
+    enabled, stats, campaign = await asyncio.gather(
+        referral_promo_enabled(), referral_user_stats(user_id), referral_scan_campaign_stats(user_id)
     )
     me = await bot.get_me()
     username = (me.username or "").strip()
@@ -12306,18 +12316,42 @@ async def _referral_screen(user_id: int, bot: Bot) -> tuple[str, InlineKeyboardM
         progress_text = "🎯 Бонусный зачёт временно остановлен."
         share_text = "DT Parser для Kleinanzeigen 👇"
 
+    if campaign.active:
+        share_text = "Попробуй DT Parser для Kleinanzeigen по моей ссылке 👇"
     share_text = translate_text(share_text, await get_user_language(user_id))
 
-    text = (
-        "<b>🎁 Получить день бесплатно</b>\n\n"
-        f"{status}\n\n"
-        f"👥 Всего новых по твоей ссылке: <b>{total}</b>\n"
-        f"✅ В зачёте акции: <b>{eligible}</b>\n"
-        f"💎 Получено: <b>+{days_earned} дн.</b>\n"
-        f"{progress_text}\n\n"
+    sections = ["<b>🎁 Пригласить друзей</b>"]
+    if campaign.ends_at is not None and (campaign.active or campaign.invited):
+        if campaign.active:
+            campaign_status = (
+                f"Принимаем приглашения до <b>{_utc_to_msk_text(campaign.ends_at)}</b> МСК.\n"
+                "Два новых друга должны завершить по одному скану в течение 48 часов после входа. "
+                "Можно начать с бесплатного скана. Бонус начисляется один раз за акцию."
+            )
+        else:
+            campaign_status = "Приём новых приглашений в акцию завершён. У каждого принятого друга есть 48 часов с момента входа."
+        campaign_text = (
+            "<b>🎁 Приведи двух — получи три дня</b>\n"
+            f"{campaign_status}\n"
+            f"🎯 Завершили первый скан: <b>{min(campaign.qualified, 2)}/2</b>"
+        )
+        if campaign.bonuses:
+            campaign_text += "\n✅ Бонус +3 дня начислен."
+        sections.append(campaign_text)
+
+    if not campaign.active:
+        sections.append(
+            f"{status}\n\n"
+            f"👥 Всего новых по твоей ссылке: <b>{total}</b>\n"
+            f"✅ В зачёте акции: <b>{eligible}</b>\n"
+            f"💎 Получено: <b>+{days_earned} дн.</b>\n"
+            f"{progress_text}"
+        )
+    sections.append(
         "<b>Твоя персональная ссылка:</b>\n"
         f"<code>{html.escape(referral_link)}</code>"
     )
+    text = "\n\n".join(sections)
 
     share_url = (
         "https://t.me/share/url?url=" + quote(referral_link, safe="") +
@@ -14000,24 +14034,31 @@ async def admin_trial_toggle_handler(callback: CallbackQuery) -> None:
     await _edit_or_answer(callback.message, text, reply_markup=admin_trial_keyboard(current))
 
 
-async def _admin_referral_text() -> tuple[str, bool]:
-    enabled, stats = await asyncio.gather(
-        referral_promo_enabled(), referral_admin_stats()
+async def _admin_referral_text() -> tuple[str, bool, ReferralScanCampaignStats]:
+    enabled, stats, campaign = await asyncio.gather(
+        referral_promo_enabled(), referral_admin_stats(), referral_scan_campaign_stats()
     )
     text = (
-        "<b>👥 Реферальная акция</b>\n\n"
+        "<b>🎁 Приведи двух — получи три дня</b>\n"
+        f"Набор: <b>{'🟢 открыт' if campaign.active else '⏹ закрыт'}</b>\n"
+        + (f"Конец набора: <b>{_utc_to_msk_text(campaign.ends_at)} МСК</b>\n" if campaign.ends_at else "")
+        + f"По ссылкам пришли: <b>{campaign.invited}</b>\n"
+        f"Завершили первый скан: <b>{campaign.qualified}</b>\n"
+        f"Получили 3 дня: <b>{campaign.bonuses}</b>\n\n"
+        "Набор длится 7 дней. После остановки уже принятые приглашения учитываются в течение 48 часов с момента входа.\n\n"
+        "<b>👥 Обычная реферальная программа</b>\n"
         f"Статус: <b>{'🟢 ВКЛ' if enabled else '⏸ ВЫКЛ'}</b>\n"
         "Условие: <b>2 новых пользователя → +1 день</b>\n"
         "Механика повторяется: 4 → +2 дня, 6 → +3 дня и т.д.\n\n"
         f"🔗 Уникальных входов по реферальным ссылкам: <b>{int(stats.get('total', 0) or 0)}</b>\n"
-        f"✅ Входов во время активной акции: <b>{int(stats.get('eligible', 0) or 0)}</b>\n"
+        f"✅ Входов в обычный зачёт: <b>{int(stats.get('eligible', 0) or 0)}</b>\n"
         f"👤 Пользователей, которые приглашали: <b>{int(stats.get('referrers', 0) or 0)}</b>\n"
         f"💎 Выдано бонусных дней: <b>{int(stats.get('days_earned', 0) or 0)}</b>\n\n"
         "<i>Считается только первый вход нового Telegram-пользователя в бот. "
         "Один человек может быть засчитан только одному пригласившему. "
         "Когда акция выключена, новые входы сохраняются в общей статистике, но не участвуют в бонусе.</i>"
     )
-    return text, bool(enabled)
+    return text, bool(enabled), campaign
 
 
 @dp.callback_query(F.data == "adminreferral")
@@ -14025,9 +14066,9 @@ async def admin_referral_handler(callback: CallbackQuery) -> None:
     if not _is_admin(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
-    text, enabled = await _admin_referral_text()
+    text, enabled, campaign = await _admin_referral_text()
     await callback.answer()
-    await _edit_or_answer(callback.message, text, reply_markup=admin_referral_keyboard(enabled))
+    await _edit_or_answer(callback.message, text, reply_markup=admin_referral_keyboard(enabled, campaign))
 
 
 @dp.callback_query(F.data == "adminreferral:toggle")
@@ -14037,9 +14078,26 @@ async def admin_referral_toggle_handler(callback: CallbackQuery) -> None:
         return
     current = await referral_promo_enabled()
     await set_referral_promo_enabled(not current)
-    text, enabled = await _admin_referral_text()
+    text, enabled, campaign = await _admin_referral_text()
     await callback.answer("Реферальная акция включена" if enabled else "Реферальная акция выключена")
-    await _edit_or_answer(callback.message, text, reply_markup=admin_referral_keyboard(enabled))
+    await _edit_or_answer(callback.message, text, reply_markup=admin_referral_keyboard(enabled, campaign))
+
+
+@dp.callback_query(F.data == "adminreferral:scan:start")
+@dp.callback_query(F.data.regexp(r"^adminreferral:scan:stop:[0-9]+$"))
+async def admin_referral_scan_campaign_handler(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    if callback.data.endswith(":start"):
+        changed = await start_referral_scan_campaign()
+        reply = "Набор открыт на 7 дней" if changed else "Набор уже открыт"
+    else:
+        changed = await stop_referral_scan_campaign(int(callback.data.rsplit(":", 1)[1]))
+        reply = "Приём новых приглашений остановлен" if changed else "Этот набор уже закрыт"
+    await callback.answer(reply)
+    text, enabled, campaign = await _admin_referral_text()
+    await _edit_or_answer(callback.message, text, reply_markup=admin_referral_keyboard(enabled, campaign))
 
 
 @dp.callback_query(F.data.startswith("adminradarfunnel:"))
@@ -15784,6 +15842,29 @@ async def payment_scheduler(bot: Bot) -> None:
         await asyncio.sleep(PAYMENT_POLL_SECONDS)
 
 
+async def referral_scan_campaign_scheduler(bot: Bot) -> None:
+    while True:
+        _referral_scan_wakeup.clear()
+        try:
+            rewards = await settle_referral_scan_campaign()
+            for user_id, until in rewards:
+                try:
+                    await bot.send_message(
+                        user_id,
+                        "🎁 <b>Твои друзья завершили первые сканы. Начислено 3 дня доступа!</b>\n"
+                        f"Доступ до <b>{_utc_to_msk_text(until)}</b> МСК.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    log.warning("Could not notify user about their referral bonus user=%s", user_id, exc_info=True)
+        except Exception:
+            log.exception("Referral scan campaign settlement failed")
+        try:
+            await asyncio.wait_for(_referral_scan_wakeup.wait(), timeout=20)
+        except TimeoutError:
+            pass
+
+
 async def subscription_lifecycle_scheduler(bot: Bot) -> None:
     """Notify users once 24h before expiry and once right after expiry."""
     while True:
@@ -16071,6 +16152,11 @@ async def _send_home_message(message: Message, user_id: int, *, intro: bool = Fa
     auto_enabled = bool(getattr(user_settings, "auto_observations", False))
     access_active = allowed(user_id)
     trial_remaining = int(trial.remaining if (not access_active and trial.eligible) else 0)
+    if not referral_enabled:
+        campaign = await referral_scan_campaign_stats(user_id)
+        referral_enabled = campaign.active or bool(
+            campaign.invited and campaign.ends_at and datetime.utcnow() <= campaign.ends_at + REFERRAL_SCAN_DEADLINE
+        )
     markup = main_keyboard(
         len(selected), admin=_is_admin(user_id), auto_observations=auto_enabled,
         access_active=access_active, trial_remaining=trial_remaining,
@@ -19446,6 +19532,9 @@ async def main() -> None:
     promotion_task = asyncio.create_task(
         promotion_scheduler(bot, ADMIN_IDS), name="scheduled-promotion-posts"
     )
+    referral_campaign_task = asyncio.create_task(
+        referral_scan_campaign_scheduler(bot), name="referral-scan-campaign"
+    )
     archive_task = asyncio.create_task(scan_archive_scheduler(), name="scan-archive-scheduler")
     database_retention_task = asyncio.create_task(
         database_retention_scheduler(), name="postgres-retention-scheduler"
@@ -19472,6 +19561,7 @@ async def main() -> None:
         payment_task.cancel()
         subscription_task.cancel()
         promotion_task.cancel()
+        referral_campaign_task.cancel()
         archive_task.cancel()
         database_retention_task.cancel()
         radar_supervisor_task.cancel()
@@ -19483,7 +19573,7 @@ async def main() -> None:
         for task in worker_tasks:
             task.cancel()
         shutdown_tasks = [
-            payment_task, subscription_task, promotion_task, archive_task, database_retention_task,
+            payment_task, subscription_task, promotion_task, referral_campaign_task, archive_task, database_retention_task,
             radar_daily_digest_task, radar_supervisor_task, *observation_tasks, *worker_tasks,
         ]
         if vinted_radar_task is not None:

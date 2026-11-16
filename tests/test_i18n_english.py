@@ -161,6 +161,7 @@ def test_radar_feeds_cards_search_and_referral_preserve_content(monkeypatch):
         assert "Search term: <b>новые</b>" in translated
         ui.search_radar_products.assert_awaited_once_with("новые",page=0,price_filter="any")
         monkeypatch.setattr(ui,"referral_promo_enabled",AsyncMock(return_value=True))
+        monkeypatch.setattr(ui,"referral_scan_campaign_stats",AsyncMock(return_value=ui.ReferralScanCampaignStats()))
         monkeypatch.setattr(ui,"referral_user_stats",AsyncMock(return_value={"total":3,"eligible":3,"progress":1,"days_earned":1}))
         monkeypatch.setattr(ui,"get_user_language",AsyncMock(return_value="en"))
         text_value, kb = await ui._referral_screen(1,NS(get_me=AsyncMock(return_value=NS(username="example_bot"))))

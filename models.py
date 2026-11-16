@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, Integer, String, Text, UniqueConstraint, Index
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, Index
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -797,6 +797,24 @@ class ReferralInvite(Base):
     promo_eligible: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
     rewarded_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+
+
+class ReferralScanCampaign(Base):
+    __tablename__ = "referral_scan_campaigns"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    starts_at: Mapped[datetime] = mapped_column(DateTime)
+    ends_at: Mapped[datetime] = mapped_column(DateTime)
+
+
+class ReferralScanInvite(Base):
+    __tablename__ = "referral_scan_invites"
+
+    invite_id: Mapped[int] = mapped_column(ForeignKey("referral_invites.id", ondelete="CASCADE"), primary_key=True)
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("referral_scan_campaigns.id"), index=True)
+    scan_deadline_at: Mapped[datetime] = mapped_column(DateTime)
+    qualified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    rewarded_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class AppSetting(Base):
